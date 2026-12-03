@@ -4,14 +4,13 @@
  *                     All rights reserved.
  ***************************************************************************/
 /*
- * ICM-42607 backend (kernel inv_icm42607 driver, IIO name "icm43600").
+ * ICM-42607 backend (kernel inv_icm42607 driver, IIO name "icm42607").
  * Single IIO device with accel+gyro; the driver's *_scale attributes
  * report the full-scale range, so SI conversion is done here.
  */
 
 #include "imu_interface.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <math.h>
 #include <stdint.h>
@@ -21,10 +20,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYSFS_PATH "/sys/bus/iio/devices/"
 #define MAX_PATH_LEN 512
-#define MAX_DEVICES 16
-#define ICM42607_NAME "icm43600"
+#define ICM42607_NAME "icm42607"
 
 #define DEFAULT_FSR_G 4.0f    /* in_accel_scale reported by driver when unset */
 #define DEFAULT_FSR_DPS 2000.0f
@@ -38,6 +35,11 @@ typedef struct {
 	float fsr_g;            /* accelerometer full scale in g */
 	float fsr_dps;          /* gyroscope full scale in dps */
 	char dev_path[MAX_PATH_LEN];
+	int powered_by_us;      /* we switched power on, so release switches it off */
+	int accel_by_us;        /* we enabled accel */
+	int gyro_by_us;         /* we enabled gyro */
+	int period_us;          /* one sample period derived from the ODR */
+	uint64_t last_read_us;  /* completion time of the previous frame */
 } Icm42607Data;
 
 static int read_int_attr(const char *dev_path, const char *attr, int *value)
@@ -142,50 +144,6 @@ static int device_has_channels(const char *dev_path, const char *type)
 	return 1;
 }
 
-static int find_device_by_name(const char *name, char *found_path, size_t found_path_size)
-{
-	char devices[MAX_DEVICES][MAX_PATH_LEN];
-	DIR *dir;
-	struct dirent *ent;
-	int count = 0;
-
-	dir = opendir(SYSFS_PATH);
-	if (!dir) {
-		return -1;
-	}
-	while ((ent = readdir(dir)) != NULL && count < MAX_DEVICES) {
-		if (!strstr(ent->d_name, "iio:device")) {
-			continue;
-		}
-		snprintf(devices[count], MAX_PATH_LEN, "%s%s", SYSFS_PATH, ent->d_name);
-		++count;
-	}
-	closedir(dir);
-
-	for (int i = 0; i < count; ++i) {
-		char name_path[MAX_PATH_LEN];
-		char current_name[64];
-		FILE *fp;
-
-		snprintf(name_path, sizeof(name_path), "%s/name", devices[i]);
-		fp = fopen(name_path, "r");
-		if (!fp) {
-			continue;
-		}
-		if (!fgets(current_name, sizeof(current_name), fp)) {
-			fclose(fp);
-			continue;
-		}
-		fclose(fp);
-		current_name[strcspn(current_name, "\r\n")] = '\0';
-		if (strcmp(current_name, name) == 0) {
-			snprintf(found_path, found_path_size, "%s", devices[i]);
-			return 0;
-		}
-	}
-	return -1;
-}
-
 static uint64_t get_current_timestamp_us(void)
 {
 	struct timespec ts;
@@ -195,14 +153,43 @@ static uint64_t get_current_timestamp_us(void)
 }
 
 /* Power on and enable both sensors if not already running. */
-static int icm42607_ensure_running(const char *dev_path)
+/*
+ * Rate sysfs attributes are in Hz with three decimals, e.g. "800.000".
+ * Convert to microseconds; 0 means unknown, in which case no pacing.
+ */
+static int icm42607_sample_period_us(const char *dev_path)
 {
+	char path[MAX_PATH_LEN];
+	FILE *fp;
+	double rate = 0.0;
+	int period;
+
+	snprintf(path, sizeof(path), "%s/in_accel_rate", dev_path);
+	fp = fopen(path, "r");
+	if (!fp) {
+		return 0;
+	}
+	if (fscanf(fp, "%lf", &rate) != 1) {
+		rate = 0.0;
+	}
+	fclose(fp);
+	if (rate <= 0.0) {
+		return 0;
+	}
+	period = (int)(1000000.0 / rate);
+	return period > 0 ? period : 1;
+}
+
+static int icm42607_ensure_running(Icm42607Data *data)
+{
+	const char *dev_path = data->dev_path;
 	int power_on = 0, acc_en = 0, gyr_en = 0, acc_rate = 0, gyr_rate = 0;
 
 	if (read_int_attr(dev_path, "in_power_on", &power_on) == 0 && power_on == 0) {
 		if (write_int_attr(dev_path, "in_power_on", 1) != 0) {
 			return -1;
 		}
+		data->powered_by_us = 1;
 	}
 	if (read_int_attr(dev_path, "in_accel_enable", &acc_en) == 0 && acc_en == 0) {
 		if (read_int_attr(dev_path, "in_accel_rate", &acc_rate) == 0 && acc_rate == 0) {
@@ -213,6 +200,7 @@ static int icm42607_ensure_running(const char *dev_path)
 		if (write_int_attr(dev_path, "in_accel_enable", 1) != 0) {
 			return -1;
 		}
+		data->accel_by_us = 1;
 	}
 	if (read_int_attr(dev_path, "in_anglvel_enable", &gyr_en) == 0 && gyr_en == 0) {
 		if (read_int_attr(dev_path, "in_anglvel_rate", &gyr_rate) == 0 && gyr_rate == 0) {
@@ -223,6 +211,7 @@ static int icm42607_ensure_running(const char *dev_path)
 		if (write_int_attr(dev_path, "in_anglvel_enable", 1) != 0) {
 			return -1;
 		}
+		data->gyro_by_us = 1;
 	}
 	return 0;
 }
@@ -233,6 +222,15 @@ static int icm42607_ensure_running(const char *dev_path)
  */
 static int icm42607_buffer_setup(const char *dev_path)
 {
+	/*
+	 * A previous instance killed without release leaves the buffer
+	 * enabled, and IIO rejects scan_elements writes while it is: the
+	 * scan element would then fail with -EBUSY. Clear the stale state
+	 * first; the buffer is ours for the duration of the session.
+	 */
+	if (write_int_attr(dev_path, "buffer0/enable", 0) != 0) {
+		return -1;
+	}
 	if (write_int_attr(dev_path, "buffer0/length", 64) != 0) {
 		return -1;
 	}
@@ -276,11 +274,13 @@ static SensorContext icm42607_init(const char *params, const char *dev_path)
 	data->fsr_dps = DEFAULT_FSR_DPS;
 	read_float_attr(dev_path, "in_anglvel_scale", &data->fsr_dps);
 
-	if (icm42607_ensure_running(dev_path) != 0) {
+	if (icm42607_ensure_running(data) != 0) {
 		fprintf(stderr, "Failed to power on/enable ICM42607 sensors\n");
 		free(data);
 		return NULL;
 	}
+
+	data->period_us = icm42607_sample_period_us(dev_path);
 
 	/* FIFO parsing only runs while buffer0 is enabled (poll func). */
 	if (icm42607_buffer_setup(dev_path) != 0) {
@@ -315,6 +315,21 @@ static int icm42607_read(SensorContext context, ImuData *data)
 		return -1;
 	}
 
+	/*
+	 * Reading sysfs faster than the ODR returns the same sample more than
+	 * once, which makes consecutive 'l' frames identical. Wait out the remainder of
+	 * the previous sample period before touching the attributes.
+	 */
+	if (icm->period_us > 0 && icm->last_read_us != 0) {
+		uint64_t now_us = get_current_timestamp_us();
+		uint64_t due_us = icm->last_read_us + (uint64_t)icm->period_us;
+
+		while (now_us < due_us) {
+			usleep((useconds_t)(due_us - now_us));
+			now_us = get_current_timestamp_us();
+		}
+	}
+
 	if (read_raw_axis(icm->dev_path, "accel", "x", &ax) != 0 ||
 		read_raw_axis(icm->dev_path, "accel", "y", &ay) != 0 ||
 		read_raw_axis(icm->dev_path, "accel", "z", &az) != 0 ||
@@ -333,6 +348,7 @@ static int icm42607_read(SensorContext context, ImuData *data)
 	data->gy = gy * icm->fsr_dps * DEG2RAD / LSB_FULL_SCALE;
 	data->gz = gz * icm->fsr_dps * DEG2RAD / LSB_FULL_SCALE;
 	data->timestamp = get_current_timestamp_us();
+	icm->last_read_us = data->timestamp;
 	data->mx = 0.0f;
 	data->my = 0.0f;
 	data->mz = 0.0f;
@@ -347,11 +363,20 @@ static void icm42607_release(SensorContext context)
 	if (!icm) {
 		return;
 	}
-	/* restore quiet state */
+	/*
+	 * Restore only what init changed. Sensors that were already running
+	 * (e.g. feeding the input interface) must keep streaming.
+	 */
 	icm42607_buffer_teardown(icm->dev_path);
-	write_int_attr(icm->dev_path, "in_accel_enable", 0);
-	write_int_attr(icm->dev_path, "in_anglvel_enable", 0);
-	write_int_attr(icm->dev_path, "in_power_on", 0);
+	if (icm->accel_by_us) {
+		write_int_attr(icm->dev_path, "in_accel_enable", 0);
+	}
+	if (icm->gyro_by_us) {
+		write_int_attr(icm->dev_path, "in_anglvel_enable", 0);
+	}
+	if (icm->powered_by_us) {
+		write_int_attr(icm->dev_path, "in_power_on", 0);
+	}
 	free(icm);
 }
 

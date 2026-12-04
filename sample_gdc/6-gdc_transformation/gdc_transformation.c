@@ -174,8 +174,12 @@ int create_and_run_vflow(gdc_info_s *gdc_info,
 			continue; // Skip non-JSON files
 		}
 
-		char json_path[256];
-		snprintf(json_path, sizeof(json_path), "./gdc_res/%s", json_filename);
+		char json_path[sizeof("./gdc_res/") + sizeof(entry->d_name)];
+		int np = snprintf(json_path, sizeof(json_path), "./gdc_res/%s", json_filename);
+		if (np < 0 || (size_t)np >= sizeof(json_path)) {
+			printf("json path too long: %s", json_filename);
+			continue;
+		}
 
 		char output_filename[256];
 		snprintf(output_filename, sizeof(output_filename), "%s.yuv", strtok(json_filename, "."));

@@ -58,8 +58,8 @@ void uvc_gadget_user_params_init(struct uvc_params *params)
 int uvc_gadget_init(struct uvc_context **pctx, char *uvc_devname,
 		    char *v4l2_devname, struct uvc_params *user_params)
 {
-	struct uvc_device *udev;
-	struct v4l2_device *vdev;
+	struct uvc_device *udev = NULL;
+	struct v4l2_device *vdev = NULL;
 	struct v4l2_format fmt;
 	struct uvc_params params;
 	struct uvc_context *ctx = NULL;

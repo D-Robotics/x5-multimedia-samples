@@ -860,6 +860,7 @@ NATIVE_ATTR_ int uvc_open(struct uvc_device **uvc, char *devname)
 
 	if (!(cap.capabilities & V4L2_CAP_VIDEO_OUTPUT)) {
 		printf("UVC: %s is no video output device\n", devname);
+		ret = -EINVAL;
 		goto err;
 	}
 

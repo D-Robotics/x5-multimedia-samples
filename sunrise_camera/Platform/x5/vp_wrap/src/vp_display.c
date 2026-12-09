@@ -4,7 +4,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#ifdef VP_DISPLAY_HAVE_UDEV
 #include <libudev.h>
+#endif
 #include <math.h>
 #include <poll.h>
 #include <stdint.h>
@@ -22,8 +24,10 @@
 #include "utils/utils_log.h"
 #include "vp_wrap.h"
 
+#ifdef VP_DISPLAY_HAVE_UDEV
 static struct udev *g_hp_udev;
 static struct udev_monitor *g_hp_mon;
+#endif
 static int g_hp_fd = -1;
 /* 无可靠 udev 时，timerfd 每秒产生 POLLIN，在 poll 内读 HDMI 状态 */
 static int g_hdmi_timer_fd = -1;
@@ -789,6 +793,7 @@ int vp_display_get_connector_info(void *handle, get_connector_info_cb_t cb)
 
 int vp_display_hotplug_init(void)
 {
+#ifdef VP_DISPLAY_HAVE_UDEV
 	g_hp_udev = udev_new();
 	if (!g_hp_udev)
 		return -1;
@@ -803,6 +808,7 @@ int vp_display_hotplug_init(void)
 	udev_monitor_filter_add_match_subsystem_devtype(g_hp_mon, "drm", NULL);
 	udev_monitor_enable_receiving(g_hp_mon);
 	g_hp_fd = udev_monitor_get_fd(g_hp_mon);
+#endif
 
 	g_hdmi_timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 	if (g_hdmi_timer_fd >= 0) {
@@ -829,6 +835,7 @@ void vp_display_hotplug_deinit(void)
 		close(g_hdmi_timer_fd);
 		g_hdmi_timer_fd = -1;
 	}
+#ifdef VP_DISPLAY_HAVE_UDEV
 	if (g_hp_mon) {
 		udev_monitor_unref(g_hp_mon);
 		g_hp_mon = NULL;
@@ -837,11 +844,13 @@ void vp_display_hotplug_deinit(void)
 		udev_unref(g_hp_udev);
 		g_hp_udev = NULL;
 	}
+#endif
 	g_hp_fd = -1;
 }
 
 int vp_display_hotplug_process(void)
 {
+#ifdef VP_DISPLAY_HAVE_UDEV
 	if (!g_hp_mon)
 		return -1;
 
@@ -857,6 +866,9 @@ int vp_display_hotplug_process(void)
 	udev_device_unref(dev);
 
 	return result;
+#else
+	return -1;
+#endif
 }
 
 int vp_display_poll_events(vp_drm_context_t *drm_ctx, int display_ready, int prev_connected, int timeout_ms)

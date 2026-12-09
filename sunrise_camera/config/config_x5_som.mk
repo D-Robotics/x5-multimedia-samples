@@ -100,6 +100,19 @@ subdir += main
 ############################################################
 ifeq ($(MODULE_VPP), y)
 	PLATFORM_LIBS_NAME := cam vpf hbmem multimedia avformat avcodec avutil swresample ffmedia gdcbin cjson alog dnn cnn_intf hbrt_bayes_aarch64 drm z dl rt pthread mk_api jsoncpp zlmediakit zltoolkit mov ext-codec mpeg flv ssl crypto
+	# libudev is optional (HDMI hotplug via udev events). Enable it only when
+	# libudev.h exists; otherwise vp_display falls back to timerfd polling, so
+	# on-board builds do not fail when libudev-dev is missing (RDK-1663).
+	# BOARD_BUILD=1: check the board rootfs; otherwise check the SDK sysroot.
+ifeq ($(BOARD_BUILD),1)
+UDEV_HEADER := $(wildcard /usr/include/libudev.h)
+else
+UDEV_HEADER := $(wildcard $(HR_BUILD_OUTPUT_DIR)/deploy/system/usr/include/libudev.h)
+endif
+ifneq ($(UDEV_HEADER),)
+PLATFORM_LIBS_NAME += udev
+CFLAGS_EX += -DVP_DISPLAY_HAVE_UDEV
+endif
 	PLATFORM_LIBS += $(patsubst %,-l%,$(PLATFORM_LIBS_NAME))
 	LDFLAGS_EX += -L$(HBRE_LIB) -L$(HR_BUILD_OUTPUT_DIR)/deploy/system/usr/lib
 endif

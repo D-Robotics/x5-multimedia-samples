@@ -224,6 +224,98 @@ vp_sensor_config_t *vp_get_sensor_config_by_name(char *sensor_name)
 	return NULL;
 }
 
+/* ===== multi-camera support: deep-copy + host bitmap ===== */
+static void *vp_dup_block(const void *src, size_t size)
+{
+	void *ret;
+
+	if (src == NULL)
+		return NULL;
+	ret = malloc(size);
+	if (ret != NULL)
+		memcpy(ret, src, size);
+	return ret;
+}
+
+vp_sensor_config_t *vp_sensor_config_clone(const vp_sensor_config_t *src)
+{
+	vp_sensor_config_t *dst;
+
+	if (src == NULL)
+		return NULL;
+	dst = (vp_sensor_config_t *)calloc(1, sizeof(vp_sensor_config_t));
+	if (dst == NULL)
+		return NULL;
+
+	*dst = *src; /* copy scalar members directly */
+	/* Deep-copy each substruct by sizeof; internal read-only pointers (like
+	 * camera_config.mipi_cfg / calibration file) stay shared with the static
+	 * config data and are not modified by the init flow. */
+	dst->camera_config = (camera_config_t *)vp_dup_block(src->camera_config, sizeof(camera_config_t));
+	dst->vin_node_attr = (vin_node_attr_t *)vp_dup_block(src->vin_node_attr, sizeof(vin_node_attr_t));
+	dst->vin_ichn_attr = (vin_ichn_attr_t *)vp_dup_block(src->vin_ichn_attr, sizeof(vin_ichn_attr_t));
+	dst->vin_ochn_attr = (vin_ochn_attr_t *)vp_dup_block(src->vin_ochn_attr, sizeof(vin_ochn_attr_t));
+	dst->vin_pdaf_ochn_attr = (vin_ochn_attr_t *)vp_dup_block(src->vin_pdaf_ochn_attr, sizeof(vin_ochn_attr_t));
+	dst->vin_attr_ex = (vin_attr_ex_t *)vp_dup_block(src->vin_attr_ex, sizeof(vin_attr_ex_t));
+	dst->isp_attr = (isp_attr_t *)vp_dup_block(src->isp_attr, sizeof(isp_attr_t));
+	dst->isp_ichn_attr = (isp_ichn_attr_t *)vp_dup_block(src->isp_ichn_attr, sizeof(isp_ichn_attr_t));
+	dst->isp_ochn_attr = (isp_ochn_attr_t *)vp_dup_block(src->isp_ochn_attr, sizeof(isp_ochn_attr_t));
+	dst->deserial_node_attr = (deserial_config_t *)vp_dup_block(src->deserial_node_attr, sizeof(deserial_config_t));
+	dst->mipi_cfg_attr = (mipi_config_t *)vp_dup_block(src->mipi_cfg_attr, sizeof(mipi_config_t));
+	dst->gpu2d_scale_crop_attr = (n2d_config_t *)vp_dup_block(src->gpu2d_scale_crop_attr, sizeof(n2d_config_t));
+	return dst;
+}
+
+void vp_sensor_config_free(vp_sensor_config_t *cfg)
+{
+	if (cfg == NULL)
+		return;
+	free(cfg->camera_config);
+	free(cfg->vin_node_attr);
+	free(cfg->vin_ichn_attr);
+	free(cfg->vin_ochn_attr);
+	free(cfg->vin_pdaf_ochn_attr);
+	free(cfg->vin_attr_ex);
+	free(cfg->isp_attr);
+	free(cfg->isp_ichn_attr);
+	free(cfg->isp_ochn_attr);
+	free(cfg->deserial_node_attr);
+	free(cfg->mipi_cfg_attr);
+	free(cfg->gpu2d_scale_crop_attr);
+	free(cfg);
+}
+
+/* camera host busy bitmap (atomic ops, concurrent-open safe) */
+static uint32_t g_camera_host_bitmap = 0;
+
+int vp_camera_host_acquire(int mipi_host)
+{
+	uint32_t bit;
+
+	if (mipi_host < 0 || mipi_host > 31)
+		return -1;
+	bit = (uint32_t)1u << mipi_host;
+	if (__atomic_fetch_or(&g_camera_host_bitmap, bit, __ATOMIC_SEQ_CST) & bit)
+		return -1; /* already in use */
+	return 0;
+}
+
+int vp_camera_host_release(int mipi_host)
+{
+	if (mipi_host < 0 || mipi_host > 31)
+		return -1;
+	__atomic_fetch_and(&g_camera_host_bitmap, ~((uint32_t)1u << mipi_host), __ATOMIC_SEQ_CST);
+	return 0;
+}
+
+int vp_camera_host_is_free(int mipi_host)
+{
+	if (mipi_host < 0 || mipi_host > 31)
+		return 0;
+	return ((__atomic_load_n(&g_camera_host_bitmap, __ATOMIC_SEQ_CST) &
+		 ((uint32_t)1u << mipi_host)) == 0);
+}
+
 // Check system endianness
 static int is_little_endian() {
 	uint16_t test = 0x0001;

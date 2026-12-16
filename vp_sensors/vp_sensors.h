@@ -128,6 +128,14 @@ int vp_get_sensor_info_by_name(const char *sensor_name, int *width , int *height
 int32_t vp_sensor_fixed_mipi_host(vp_sensor_config_t *sensor_config, vp_csi_config_t* mipi_config);
 int32_t vp_sensor_multi_fixed_mipi_host(vp_sensor_config_t *sensor_config, int used_mipi_host, vp_csi_config_t* mipi_config);
 
+/* Multi-camera support: per-instance deep copy of the sensor config and a
+ * process-wide mipi-host busy bitmap so concurrent opens do not collide. */
+vp_sensor_config_t *vp_sensor_config_clone(const vp_sensor_config_t *src);
+void vp_sensor_config_free(vp_sensor_config_t *cfg);
+int vp_camera_host_acquire(int mipi_host);
+int vp_camera_host_release(int mipi_host);
+int vp_camera_host_is_free(int mipi_host);
+
 #ifdef __cplusplus
 }
 #endif

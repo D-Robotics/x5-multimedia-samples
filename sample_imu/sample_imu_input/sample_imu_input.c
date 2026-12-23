@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <sys/ioctl.h>
 #include <stdint.h>
 #include <time.h>
 #include <inttypes.h>
@@ -10,7 +11,7 @@
 
 // ========== Driver unified report format ==========
 #define DEFAULT_INPUT_DEV_PATH "/dev/input/event1"
-#define BMI088_MSC_DATA 0x04                // MSC code used by the driver (must match kernel)
+#define IMU_MSC_DATA 0x04                   // MSC code used by the driver (must match kernel)
 #define MSC_DATA_COUNT 9                    // MSC fields per frame: 6 axes + timestamp (2 words) + IRQ count
 #define ACC_X_IDX 0                         // accelerometer X index
 #define ACC_Y_IDX 1                         // accelerometer Y index
@@ -22,11 +23,23 @@
 #define TS_LOW_IDX 7                        // timestamp low 32 bits index
 #define IRQ_COUNT 8                         // IRQ count index
 
+static const char *input_device_model(const char *name)
+{
+    if (strstr(name, "icm42688"))
+        return "ICM42688";
+    if (strstr(name, "icm42607"))
+        return "ICM42607";
+    if (strstr(name, "bmi088"))
+        return "BMI088";
+    return "IMU";
+}
 
 int main(int argc, char **argv) {
     int fd;
     struct input_event ev;
     const char *dev_path = (argc > 1) ? argv[1] : DEFAULT_INPUT_DEV_PATH;
+    char dev_name[128] = {0};
+    const char *model;
     // Cache MSC values reported by the driver (in driver-defined order)
     int32_t msc_data[MSC_DATA_COUNT] = {0};
     int msc_index = 0;  // Index of the next MSC field in the current frame
@@ -43,8 +56,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (ioctl(fd, EVIOCGNAME(sizeof(dev_name)), dev_name) < 0)
+        snprintf(dev_name, sizeof(dev_name), "unknown input device");
+    model = input_device_model(dev_name);
+
     printf("========================================\n");
-    printf("BMI088 input reader (unified MSC code)\n");
+    printf("%s input reader (unified MSC code)\n", model);
+    printf("Input device: %s\n", dev_name);
     printf("Device path: %s\n", dev_path);
     printf("Press Ctrl+C to exit\n");
     printf("========================================\n\n");
@@ -64,9 +82,9 @@ int main(int argc, char **argv) {
         ++event_count;
 
         switch (ev.type) {
-            // Parse only EV_MSC events with BMI088_MSC_DATA
+            // Parse only EV_MSC events with IMU_MSC_DATA
             case EV_MSC:
-                if (ev.code == BMI088_MSC_DATA) {
+                if (ev.code == IMU_MSC_DATA) {
                     if (msc_index < MSC_DATA_COUNT) {
                         msc_data[msc_index++] = ev.value;  // Store fields in order
                     } else {
